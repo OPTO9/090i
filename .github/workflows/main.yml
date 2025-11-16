@@ -1,0 +1,108 @@
+name: Windows RDP via Ngrok (Germany)
+on: [push]
+jobs:
+  rdp-setup:
+    runs-on: windows-latest
+    timeout-minutes: 360  # GitHub Free max runtime is 6 hours
+    steps:
+    - name: Download and extract Ngrok
+      run: |
+        Invoke-WebRequest "https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-stable-windows-amd64.zip" -OutFile ngrok.zip
+        Expand-Archive ngrok.zip -DestinationPath "$env:USERPROFILE"
+        Remove-Item ngrok.zip
+        Copy-Item "$env:USERPROFILE\ngrok.exe" "$env:GITHUB_WORKSPACE"
+    
+    - name: Authenticate Ngrok
+      run: |
+        $ErrorActionPreference = "Stop"
+        .\ngrok.exe authtoken "${{ secrets.NGROK_AUTH_TOKEN }}"
+    
+    - name: Enable RDP and Firewall
+      run: |
+        Set-ItemProperty -Path "HKLM:\System\CurrentControlSet\Control\Terminal Server" -Name "fDenyTSConnections" -Value 0
+        Enable-NetFirewallRule -DisplayGroup "Remote Desktop"
+        New-NetFirewallRule -DisplayName "Allow RDP via Ngrok" -Direction Inbound -Action Allow -Protocol TCP -LocalPort 3389
+    
+    - name: Create Admin User
+      run: |
+        net user kamel007 Kamel@123 /add
+        net localgroup administrators kamel007 /add
+    
+    - name: Start Ngrok Tunnel (Germany Region)
+      run: |
+        # Start ngrok in background
+        Start-Process -FilePath "$pwd\ngrok.exe" -ArgumentList "tcp 3389 --region eu --log=stdout" -NoNewWindow -RedirectStandardOutput ngrok.log -RedirectStandardError ngrok_error.log
+        
+        Write-Output "Waiting for Ngrok tunnel to establish..."
+        Start-Sleep -Seconds 10
+        
+        $tunnelUrl = $null
+        $maxAttempts = 20
+        $attempt = 0
+        
+        while ($attempt -lt $maxAttempts -and -not $tunnelUrl) {
+          $attempt++
+          Write-Output "Attempt $attempt of $maxAttempts..."
+          Start-Sleep -Seconds 3
+          
+          # Try API method
+          try {
+            $response = Invoke-RestMethod -Uri "http://localhost:4040/api/tunnels" -TimeoutSec 5 -ErrorAction Stop
+            if ($response.tunnels -and $response.tunnels.Count -gt 0) {
+              $tunnelUrl = $response.tunnels[0].public_url -replace "tcp://", ""
+              Write-Output "✅ Tunnel found via API: $tunnelUrl"
+            }
+          } catch {
+            Write-Output "API not ready yet, trying log file..."
+          }
+          
+          # Try log file method if API failed
+          if (-not $tunnelUrl) {
+            if (Test-Path ngrok.log) {
+              $logContent = Get-Content ngrok.log -Raw -ErrorAction SilentlyContinue
+              if ($logContent -match 'url=tcp://([a-zA-Z0-9\.\-]+:\d+)') {
+                $tunnelUrl = $matches[1]
+                Write-Output "✅ Tunnel found via log: $tunnelUrl"
+              }
+            }
+          }
+        }
+        
+        # Display error logs if tunnel failed
+        if (-not $tunnelUrl) {
+          Write-Output "::error::Failed to establish Ngrok tunnel after $maxAttempts attempts"
+          Write-Output "=== NGROK LOG ==="
+          if (Test-Path ngrok.log) { Get-Content ngrok.log }
+          Write-Output "=== NGROK ERROR LOG ==="
+          if (Test-Path ngrok_error.log) { Get-Content ngrok_error.log }
+          exit 1
+        }
+        
+        # Display connection details
+        Write-Output ""
+        Write-Output "============================================"
+        Write-Output "||     ✅ RDP CONNECTION DETAILS (EU)    ||"
+        Write-Output "============================================"
+        Write-Output "Address: $tunnelUrl"
+        Write-Output "Username: kamel007"
+        Write-Output "Password: Kamel@123"
+        Write-Output "Region: Europe (Germany)"
+        Write-Output "--------------------------------------------"
+        Write-Output "Instructions:"
+        Write-Output "1. Press Win + R, type 'mstsc' and hit Enter"
+        Write-Output "2. Connect to: $tunnelUrl"
+        Write-Output "3. Use credentials above"
+        Write-Output "============================================"
+        Write-Output ""
+        
+        # Keep session alive
+        Write-Output "Keeping session alive... (Press Ctrl+C in Actions to stop)"
+        while ($true) { 
+          Start-Sleep -Seconds 300
+          Write-Output "Session still active at $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')"
+        }
+    
+    - name: Cleanup Ngrok
+      if: always()
+      run: |
+        Stop-Process -Name "ngrok" -Force -ErrorAction SilentlyContinue
